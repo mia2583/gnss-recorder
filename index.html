@@ -229,9 +229,19 @@ $('start').onclick = () => {
   tick();
 };
 
+// 마지막 CSV 행 → "위도, 경도 (±정확도 m) · n초 전". 아직 행이 없으면 null
+function latest(rows) {
+  if (rows.length < 2) return null;
+  const [t, lat, lon, acc] = rows[rows.length - 1].trim().split(',');
+  const ago = Math.max(0, Date.now() / 1000 - Number(t)).toFixed(1);
+  return `${Number(lat).toFixed(7)}, ${Number(lon).toFixed(7)} (±${acc || '?'} m) · ${ago}초 전`;
+}
+
 function tick() {
   if (!rec) return;
   show('recStatus', `녹화 중 (${rec.mode === 'rtk' ? 'RTK 적용' : 'RTK 미적용'})\n` +
+    `F9P    : ${latest(rec.f9p) ?? `위치 없음${gga ? ` (${gga.quality})` : ''}`}\n` +
+    `휴대폰 : ${latest(rec.phone) ?? (rec.watch === null ? '기록 안 함' : '위치 대기 중')}\n` +
     `F9P ${rec.f9p.length - 1}행 · 휴대폰 ${rec.phone.length - 1}행 · RTCM ${rec.rtcm.reduce((s, c) => s + c.byteLength, 0)} bytes`);
   setTimeout(tick, 1000);
 }
