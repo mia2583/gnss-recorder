@@ -18,7 +18,7 @@
 </style>
 </head>
 <body>
-<h1>GNSS Recorder <small>v3</small></h1>
+<h1>GNSS Recorder <small>v4</small></h1>
 
 <fieldset>
   <legend>1. F9P 연결 (USB OTG)</legend>
@@ -102,6 +102,11 @@ $('usbConnect').onclick = async () => {
     // 설정을 항상 다시 골라야 안드로이드에서 인터페이스를 잡을 수 있다 (USBTE와 같은 순서)
     await dev.selectConfiguration(1);
     const itf = findBulkInterface(dev);
+    // 크롬은 cdc_acm 드라이버를 제어 인터페이스(class 2)에서만 떼어낼 수 있다.
+    // 제어 인터페이스를 먼저 잡으면 cdc_acm이 데이터 인터페이스까지 놓아준다.
+    for (const i of dev.configuration.interfaces) {
+      if (i.alternate.interfaceClass === 2) await dev.claimInterface(i.interfaceNumber).catch(() => {});
+    }
     await dev.claimInterface(itf.number);
     usb = { dev, epIn: itf.epIn, epOut: itf.epOut };
     $('usbConnect').disabled = true;
