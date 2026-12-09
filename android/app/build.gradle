@@ -1,0 +1,56 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.mia2583.gnssrecorder'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'io.github.mia2583.gnssrecorder'
+        minSdk 29
+        targetSdk 34
+        def run = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int
+        versionCode run
+        versionName "0.1.${run}"
+    }
+
+    // 서명 키는 GitHub Actions 비밀값에서만 받는다. 같은 키로 서명해야 앱을 지우지 않고 업데이트할 수 있다.
+    def keystore = System.getenv('KEYSTORE_PATH')
+    signingConfigs {
+        if (keystore) {
+            release {
+                storeFile file(keystore)
+                storeType 'pkcs12'
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias 'gnss'
+                keyPassword System.getenv('KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (keystore) signingConfig signingConfigs.release
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        // shortcut: 첫 빌드가 lint 경고로 막히지 않게 릴리스 lint를 끔, 앱이 안정되면 다시 켤 것
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

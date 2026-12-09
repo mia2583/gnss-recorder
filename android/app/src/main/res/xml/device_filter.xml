@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- u-blox ZED-F9P USB (VID 0x1546, PID 0x01A9 · 0x01A8 · 0x01A7). 꽂으면 이 앱을 열지 묻는다. -->
+<resources>
+    <usb-device vendor-id="5446" product-id="425" />
+    <usb-device vendor-id="5446" product-id="424" />
+    <usb-device vendor-id="5446" product-id="423" />
+</resources>

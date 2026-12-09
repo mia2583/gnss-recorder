@@ -1,0 +1,536 @@
+package io.github.mia2583.gnssrecorder;
+
+import android.Manifest;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Looper;
+import android.provider.MediaStore;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Base64;
+import java.util.Date;
+import java.util.Locale;
+
+/** F9P(USB) · NTRIP · 휴대폰 위치 · 파일 기록을 모두 맡는다. 화면과 서비스가 함께 쓰는 하나뿐인 객체. */
+final class Recorder {
+    static final Recorder I = new Recorder();
+
+    static final String SAVE_DIR = Environment.DIRECTORY_DOWNLOADS + "/gnss-recorder";
+    private static final int NTRIP_RETRY_MS = 5_000;
+    private static final int NTRIP_IDLE_LIMIT_MS = 60_000;
+    private static final int GGA_INTERVAL_MS = 10_000;
+
+    // ---------- 화면 표시용 상태 ----------
+    volatile String usbStatus = "연결 안 됨";
+    volatile boolean usbError;
+    volatile String ntripStatus = "연결 안 됨";
+    volatile boolean ntripError;
+    volatile boolean forwardToF9p = true;
+
+    // ---------- F9P ----------
+    private volatile UsbDeviceConnection usb;
+    private volatile UsbEndpoint epOut;
+    private volatile Thread usbThread;
+    private long nmeaLines;
+    private volatile String lastGga;
+    private volatile String ggaText;
+
+    // ---------- NTRIP ----------
+    private volatile Thread ntripThread;
+    private volatile Socket ntripSocket;
+    private long rtcmTotal;
+
+    // ---------- 녹화 ----------
+    private Session rec;
+    private String lastResult;
+    private LocationListener locationListener;
+
+    private Recorder() {
+    }
+
+    /** 녹화 한 번의 파일과 집계. */
+    private static final class Session {
+        final boolean rtk;
+        final boolean usePhone;
+        final Nmea.EpochAssembler assembler = new Nmea.EpochAssembler();
+        final OutputStream f9p;
+        final OutputStream phone;
+        final OutputStream rtcm;
+        final OutputStream nmea;
+        long f9pRows;
+        long phoneRows;
+        long rtcmBytes;
+        String lastF9p;
+        String lastPhone;
+        String note;
+
+        Session(ContentResolver r, boolean rtk, boolean usePhone) throws IOException {
+            this.rtk = rtk;
+            this.usePhone = usePhone;
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            f9p = open(r, "f9p_" + (rtk ? "rtk" : "nortk") + "_" + stamp + ".csv", "text/csv");
+            phone = usePhone ? open(r, "phone_" + stamp + ".csv", "text/csv") : null;
+            rtcm = open(r, "rtcm_" + stamp + ".rtcm", "application/octet-stream");
+            nmea = open(r, "nmea_" + stamp + ".nmea", "application/octet-stream");
+            f9p.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
+            if (phone != null) phone.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
+        }
+
+        /** 다운로드/gnss-recorder 폴더에 새 파일을 만든다. 녹화 중에도 계속 써서 앱이 죽어도 앞부분은 남는다. */
+        private static OutputStream open(ContentResolver r, String name, String mime) throws IOException {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, SAVE_DIR);
+            Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            OutputStream os = uri == null ? null : r.openOutputStream(uri);
+            if (os == null) throw new IOException(name + " 파일을 만들 수 없습니다");
+            return new BufferedOutputStream(os);
+        }
+
+        void flushAll() throws IOException {
+            for (OutputStream os : new OutputStream[]{f9p, phone, rtcm, nmea}) if (os != null) os.flush();
+        }
+
+        void closeAll() {
+            for (OutputStream os : new OutputStream[]{f9p, phone, rtcm, nmea}) {
+                try {
+                    if (os != null) os.close();
+                } catch (IOException ignored) {
+                    // 닫기 실패는 이미 쓴 내용에 영향이 없다
+                }
+            }
+        }
+    }
+
+    // =====================================================================
+    // F9P (USB)
+    // =====================================================================
+
+    /** 권한을 받은 F9P를 연다. 실패하면 이유를, 성공하면 null을 돌려준다. */
+    synchronized String connectUsb(UsbManager um, UsbDevice dev) {
+        closeUsb(null);
+        UsbDeviceConnection c = um.openDevice(dev);
+        if (c == null) return "장치를 열 수 없습니다";
+
+        UsbInterface data = null;
+        UsbEndpoint in = null;
+        UsbEndpoint out = null;
+        for (int i = 0; i < dev.getInterfaceCount() && data == null; i++) {
+            UsbInterface itf = dev.getInterface(i);
+            UsbEndpoint bulkIn = null;
+            UsbEndpoint bulkOut = null;
+            for (int e = 0; e < itf.getEndpointCount(); e++) {
+                UsbEndpoint ep = itf.getEndpoint(e);
+                if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
+                if (ep.getDirection() == UsbConstants.USB_DIR_IN) bulkIn = ep;
+                else bulkOut = ep;
+            }
+            if (bulkIn != null) {
+                data = itf;
+                in = bulkIn;
+                out = bulkOut;
+            }
+        }
+        if (data == null) {
+            c.close();
+            return "bulk IN 통로를 찾지 못했습니다";
+        }
+        // 안드로이드 기본 드라이버(cdc_acm)가 잡고 있어도 앱은 force=true로 떼어낼 수 있다
+        for (int i = 0; i < dev.getInterfaceCount(); i++) c.claimInterface(dev.getInterface(i), true);
+        if (!c.claimInterface(data, true)) {
+            c.close();
+            return "데이터 인터페이스를 잡지 못했습니다";
+        }
+
+        usb = c;
+        epOut = out;
+        nmeaLines = 0;
+        setUsb("연결됨 · 데이터 대기 중", false);
+        final UsbEndpoint epIn = in;
+        Thread t = new Thread(() -> readUsb(c, epIn), "usb");
+        usbThread = t;
+        t.start();
+        return null;
+    }
+
+    /** F9P 연결을 닫는다. reason이 있으면 오류로 표시한다. */
+    synchronized void closeUsb(String reason) {
+        usbThread = null;
+        UsbDeviceConnection c = usb;
+        usb = null;
+        epOut = null;
+        if (c != null) c.close();
+        if (reason != null) setUsb(reason, true);
+    }
+
+    boolean usbConnected() {
+        return usb != null;
+    }
+
+    private void setUsb(String text, boolean error) {
+        usbStatus = text;
+        usbError = error;
+    }
+
+    private void readUsb(UsbDeviceConnection c, UsbEndpoint in) {
+        byte[] buf = new byte[16384];
+        StringBuilder pending = new StringBuilder();
+        Thread me = Thread.currentThread();
+        while (usbThread == me) {
+            long start = System.nanoTime();
+            int n = c.bulkTransfer(in, buf, buf.length, 500);
+            if (n <= 0) {
+                // 시간 초과가 아닌 즉시 실패는 장치가 빠진 것이므로 헛돌지 않게 잠시 쉰다
+                if (System.nanoTime() - start < 10_000_000L) sleepQuietly(100);
+                continue;
+            }
+            for (int i = 0; i < n; i++) {
+                char ch = (char) (buf[i] & 0xff);
+                if (ch == '\n') {
+                    onNmeaLine(pending.toString().trim());
+                    pending.setLength(0);
+                } else if (pending.length() < 4096) { // 줄바꿈 없는 쓰레기가 무한히 쌓이지 않게
+                    pending.append(ch);
+                }
+            }
+        }
+    }
+
+    private void onNmeaLine(String line) {
+        String[] f = Nmea.split(line);
+        if (f == null) return;
+        nmeaLines++;
+        try {
+            if (f[0].equals("GGA")) {
+                lastGga = line;
+                ggaText = Nmea.ggaText(f);
+            }
+            synchronized (this) {
+                if (rec != null) {
+                    write(rec.nmea, line + "\n");
+                    String row = rec.assembler.push(f);
+                    if (row != null) addF9pRow(row);
+                }
+            }
+        } catch (RuntimeException e) {
+            // 체크섬은 맞지만 형식이 이상한 문장 하나 때문에 수신이 멈추지 않게 한다
+        }
+        setUsb("연결됨 · 수신 문장 " + nmeaLines + "\n" + (ggaText != null ? ggaText : "GGA 대기 중"), false);
+    }
+
+    private void sendToF9p(byte[] b, int n) {
+        UsbDeviceConnection c = usb;
+        UsbEndpoint out = epOut;
+        if (c == null || out == null) return;
+        for (int off = 0; off < n; off += 16384) {
+            if (c.bulkTransfer(out, b, off, Math.min(16384, n - off), 1000) < 0) {
+                setUsb("보정 데이터를 F9P에 전달하지 못했습니다", true);
+                return;
+            }
+        }
+    }
+
+    // =====================================================================
+    // NTRIP
+    // =====================================================================
+
+    /** 캐스터에 접속해 보정 데이터를 받는다. 끊기면 5초 뒤 다시 접속한다. */
+    void startNtrip(String host, int port, String mount, String user, String pass) {
+        stopNtrip();
+        Thread t = new Thread(() -> ntripLoop(host, port, mount, user, pass), "ntrip");
+        ntripThread = t;
+        t.start();
+    }
+
+    void stopNtrip() {
+        Thread t = ntripThread;
+        ntripThread = null;
+        closeQuietly(ntripSocket);
+        if (t != null) {
+            t.interrupt();
+            setNtrip("연결 끊음", false);
+        }
+    }
+
+    boolean ntripRunning() {
+        return ntripThread != null;
+    }
+
+    private void setNtrip(String text, boolean error) {
+        ntripStatus = text;
+        ntripError = error;
+    }
+
+    private void ntripLoop(String host, int port, String mount, String user, String pass) {
+        Thread me = Thread.currentThread();
+        while (ntripThread == me) {
+            setNtrip("연결 중…", false);
+            String why;
+            try {
+                why = streamNtrip(me, host, port, mount, user, pass);
+            } catch (IOException e) {
+                why = "연결 실패: " + e.getMessage();
+            }
+            if (ntripThread != me) return;
+            setNtrip(why + "\n" + NTRIP_RETRY_MS / 1000 + "초 뒤 다시 연결합니다", true);
+            if (!sleepQuietly(NTRIP_RETRY_MS)) return;
+        }
+    }
+
+    /** 한 번 접속해 끊길 때까지 받는다. 끊긴 이유를 돌려준다. */
+    private String streamNtrip(Thread me, String host, int port, String mount, String user, String pass) throws IOException {
+        try (Socket s = new Socket()) {
+            ntripSocket = s;
+            s.connect(new InetSocketAddress(host, port), 10_000);
+            s.setSoTimeout(5_000);
+            OutputStream out = s.getOutputStream();
+            InputStream in = new BufferedInputStream(s.getInputStream());
+
+            // NTRIP 1.0 요청: 응답이 청크 인코딩 없이 바로 RTCM으로 와서 처리가 단순하다
+            String auth = Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8));
+            out.write(("GET /" + mount + " HTTP/1.0\r\nHost: " + host + "\r\nUser-Agent: NTRIP gnss-recorder\r\n"
+                    + "Accept: */*\r\nAuthorization: Basic " + auth + "\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.ISO_8859_1));
+            sendGga(out); // VRS 마운트는 내 위치(GGA)를 받아야 보정을 보낸다
+
+            String first = readLine(in);
+            if (first.startsWith("HTTP/")) {
+                if (!first.contains(" 200")) return explain(first);
+                while (!readLine(in).isEmpty()) {
+                    // 응답 헤더는 쓰지 않는다
+                }
+            } else if (first.startsWith("ICY 200")) {
+                in.mark(2);
+                if (in.read() != '\r' || in.read() != '\n') in.reset(); // 일부 캐스터가 붙이는 빈 줄
+            } else {
+                return explain(first);
+            }
+
+            byte[] buf = new byte[4096];
+            long lastData = System.currentTimeMillis();
+            long lastGgaSent = lastData;
+            while (ntripThread == me) {
+                int n;
+                try {
+                    n = in.read(buf);
+                } catch (SocketTimeoutException e) {
+                    n = 0;
+                }
+                long now = System.currentTimeMillis();
+                if (n < 0) return "캐스터가 연결을 닫았습니다";
+                if (n > 0) {
+                    lastData = now;
+                    onRtcm(buf, n);
+                } else if (now - lastData > NTRIP_IDLE_LIMIT_MS) {
+                    return NTRIP_IDLE_LIMIT_MS / 1000 + "초 동안 보정 데이터가 없습니다"
+                            + (lastGga == null ? " (F9P 위치가 없어 GGA를 못 보냄)" : "");
+                }
+                if (now - lastGgaSent > GGA_INTERVAL_MS) {
+                    sendGga(out);
+                    lastGgaSent = now;
+                }
+            }
+            return "연결 끊음";
+        } finally {
+            ntripSocket = null;
+        }
+    }
+
+    private static String explain(String first) {
+        if (first.contains(" 401")) return "아이디 또는 비밀번호가 틀렸습니다 (" + first + ")";
+        if (first.startsWith("SOURCETABLE")) return "마운트포인트를 찾지 못했습니다";
+        return "캐스터 응답: " + first;
+    }
+
+    /** 위치가 잡힌 GGA만 캐스터에 보낸다. */
+    private void sendGga(OutputStream out) throws IOException {
+        String g = lastGga;
+        String[] f = g == null ? null : Nmea.split(g);
+        if (f == null || f.length < 7 || f[6].isEmpty() || f[6].equals("0")) return;
+        out.write((g + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
+    }
+
+    private void onRtcm(byte[] buf, int n) {
+        rtcmTotal += n;
+        synchronized (this) {
+            if (rec != null) {
+                try {
+                    rec.rtcm.write(buf, 0, n);
+                    rec.rtcmBytes += n;
+                } catch (IOException e) {
+                    rec.note = "RTCM 파일 쓰기 실패: " + e.getMessage();
+                }
+            }
+        }
+        boolean forward = forwardToF9p;
+        if (forward) sendToF9p(buf, n);
+        setNtrip("수신 중 · 누적 " + rtcmTotal + " bytes · " + (forward ? "F9P에 전달 중" : "기록만 (F9P에 전달 안 함)"), false);
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        for (int c; (c = in.read()) != '\n'; ) {
+            if (c < 0) throw new IOException("응답 없이 연결이 닫혔습니다");
+            if (c != '\r' && sb.length() < 1024) sb.append((char) c);
+        }
+        return sb.toString();
+    }
+
+    // =====================================================================
+    // 녹화
+    // =====================================================================
+
+    /** 녹화를 시작한다. 실패하면 이유를, 성공하면 null을 돌려준다. */
+    synchronized String startRecording(Context ctx, boolean rtk, boolean usePhone) {
+        if (rec != null) return null;
+        try {
+            rec = new Session(ctx.getContentResolver(), rtk, usePhone);
+        } catch (IOException e) {
+            return "파일을 만들지 못했습니다: " + e.getMessage();
+        }
+        lastResult = null;
+        if (usePhone) startPhoneLocation(ctx);
+        ctx.startForegroundService(new Intent(ctx, RecorderService.class));
+        return null;
+    }
+
+    synchronized void stopRecording(Context ctx) {
+        if (rec == null) return;
+        String last = rec.assembler.flush();
+        if (last != null) addF9pRow(last);
+        if (locationListener != null) {
+            ctx.getSystemService(LocationManager.class).removeUpdates(locationListener);
+            locationListener = null;
+        }
+        rec.closeAll();
+        lastResult = "녹화 종료 · F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows + "행 · RTCM " + rec.rtcmBytes
+                + " bytes\n저장 위치: 내 파일 > 다운로드 > gnss-recorder";
+        rec = null;
+        ctx.stopService(new Intent(ctx, RecorderService.class));
+    }
+
+    synchronized boolean recording() {
+        return rec != null;
+    }
+
+    private void startPhoneLocation(Context ctx) {
+        if (ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            rec.note = "위치 권한이 없어 기록하지 못합니다";
+            return;
+        }
+        // 안드로이드 10(API 29)에서는 기본 구현이 없는 메서드까지 모두 구현해야 한다
+        locationListener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location l) {
+                onPhoneLocation(l);
+            }
+
+            @Override
+            public void onStatusChanged(String provider, int status, Bundle extras) {
+            }
+
+            @Override
+            public void onProviderEnabled(String provider) {
+            }
+
+            @Override
+            public void onProviderDisabled(String provider) {
+            }
+        };
+        ctx.getSystemService(LocationManager.class)
+                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 0, 0, locationListener, Looper.getMainLooper());
+    }
+
+    private synchronized void onPhoneLocation(Location l) {
+        if (rec == null || rec.phone == null) return;
+        String row = Nmea.phoneRow(l.getTime(), l.getLatitude(), l.getLongitude(),
+                l.hasAccuracy() ? l.getAccuracy() : null, l.hasSpeed() ? l.getSpeed() : null,
+                l.hasBearing() ? l.getBearing() : null);
+        write(rec.phone, row + "\n");
+        rec.phoneRows++;
+        rec.lastPhone = row;
+    }
+
+    private void addF9pRow(String row) {
+        write(rec.f9p, row + "\n");
+        rec.f9pRows++;
+        rec.lastF9p = row;
+    }
+
+    private void write(OutputStream os, String text) {
+        try {
+            os.write(text.getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            rec.note = "파일 쓰기 실패: " + e.getMessage();
+        }
+    }
+
+    /** 1초마다 화면이 부른다. 녹화 중이면 버퍼를 파일에 내려 쓰고 상태 문장을 돌려준다. */
+    synchronized String recordingText() {
+        if (rec == null) return lastResult != null ? lastResult : "대기 중";
+        try {
+            rec.flushAll();
+        } catch (IOException e) {
+            rec.note = "파일 쓰기 실패: " + e.getMessage();
+        }
+        String g = ggaText;
+        return "녹화 중 (" + (rec.rtk ? "RTK 적용" : "RTK 미적용") + ")\n"
+                + "F9P    : " + (rec.lastF9p != null ? latest(rec.lastF9p) : "위치 없음" + (g != null ? " (" + g + ")" : "")) + "\n"
+                + "휴대폰 : " + (rec.lastPhone != null ? latest(rec.lastPhone) : !rec.usePhone ? "기록 안 함" : "위치 대기 중") + "\n"
+                + "F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows + "행 · RTCM " + rec.rtcmBytes + " bytes"
+                + (rec.note != null ? "\n" + rec.note : "");
+    }
+
+    /** CSV 행 → "위도, 경도 (±정확도 m) · n초 전". */
+    private static String latest(String row) {
+        String[] c = row.split(",", -1);
+        double ago = Math.max(0, System.currentTimeMillis() / 1000.0 - Double.parseDouble(c[0]));
+        return String.format(Locale.US, "%.7f, %.7f (±%s m) · %.1f초 전",
+                Double.parseDouble(c[1]), Double.parseDouble(c[2]), c[3].isEmpty() ? "?" : c[3], ago);
+    }
+
+    // =====================================================================
+
+    private static boolean sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException e) {
+            return false;
+        }
+    }
+
+    private static void closeQuietly(Socket s) {
+        try {
+            if (s != null) s.close();
+        } catch (IOException ignored) {
+            // 이미 닫힌 소켓
+        }
+    }
+}

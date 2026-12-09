@@ -1,0 +1,55 @@
+# android/ 가 바뀌면 APK를 빌드해 "android-latest" 릴리스에 올린다.
+# 휴대폰에서 받기: https://github.com/mia2583/gnss-recorder/releases/download/android-latest/gnss-recorder.apk
+name: android
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      # 비밀값 KEYSTORE_B64가 있으면 고정 키로 서명한 release, 없으면 빌드마다 키가 바뀌는 debug를 만든다.
+      # shortcut: debug는 업데이트 때 기존 앱을 지워야 함, 서명 키 비밀값을 등록하면 자동으로 release로 바뀐다
+      - name: 테스트 · 빌드
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            KEYSTORE_PATH="$RUNNER_TEMP/release.p12" gradle --no-daemon test assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk gnss-recorder.apk
+          else
+            gradle --no-daemon test assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk gnss-recorder.apk
+          fi
+
+      - name: 릴리스에 APK 올리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete android-latest --yes --cleanup-tag || true
+          gh release create android-latest gnss-recorder.apk --target "$GITHUB_SHA" \
+            --title "Android 앱 (빌드 ${{ github.run_number }})" \
+            --notes "휴대폰에서 gnss-recorder.apk를 받아 설치하세요. 업데이트할 때도 같은 방법으로 덮어 설치하면 됩니다."
