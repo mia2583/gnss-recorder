@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNSS Recorder</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 0 auto; padding: 12px; max-width: 640px; }
+  fieldset { border: 1px solid #bbb; border-radius: 8px; margin: 0 0 12px; padding: 8px 12px 12px; }
+  legend { font-weight: 600; }
+  button { font: inherit; padding: 12px 16px; margin: 4px 4px 4px 0; border-radius: 8px; border: 1px solid #888; background: #f4f4f4; }
+  button:disabled { opacity: 0.4; }
+  #start { background: #d8f0d8; } #stop { background: #f6d6d6; }
+  input[type=text], input[type=password], input[type=url] { font: inherit; width: 100%; box-sizing: border-box; padding: 8px; margin: 2px 0 8px; }
+  .status { font-family: ui-monospace, monospace; font-size: 14px; white-space: pre-wrap; background: #f7f7f7; padding: 8px; border-radius: 6px; margin-top: 6px; }
+  .err { color: #b00020; }
+  label { display: block; margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>GNSS Recorder</h1>
+
+<fieldset>
+  <legend>1. F9P 연결 (USB OTG)</legend>
+  <button id="usbConnect" type="button">F9P 연결</button>
+  <div id="usbStatus" class="status" aria-live="polite">연결 안 됨</div>
+</fieldset>
+
+<fieldset>
+  <legend>2. RTK 보정 (NTRIP)</legend>
+  <label><input type="radio" name="mode" value="rtk" checked> RTK 적용 — 보정 데이터를 F9P에 전달</label>
+  <label><input type="radio" name="mode" value="nortk"> RTK 미적용 — 보정 데이터는 파일로만 기록</label>
+  <label for="caster">캐스터 주소 (https://host:port)</label>
+  <input id="caster" type="url" placeholder="https://caster.example.com:443" autocomplete="off">
+  <label for="mount">마운트포인트</label>
+  <input id="mount" type="text" autocomplete="off">
+  <label for="user">사용자</label>
+  <input id="user" type="text" autocomplete="off">
+  <label for="pass">비밀번호</label>
+  <input id="pass" type="password" autocomplete="off">
+  <button id="ntripConnect" type="button">보정 연결</button>
+  <div id="ntripStatus" class="status" aria-live="polite">연결 안 됨</div>
+</fieldset>
+
+<fieldset>
+  <legend>3. 녹화</legend>
+  <label><input id="usePhone" type="checkbox" checked> 휴대폰 자체 GPS도 기록</label>
+  <button id="start" type="button">녹화 시작</button>
+  <button id="stop" type="button" disabled>녹화 종료</button>
+  <div id="recStatus" class="status" aria-live="polite">대기 중</div>
+</fieldset>
+
+<fieldset>
+  <legend>4. 파일 받기</legend>
+  <button id="dlF9p" type="button" disabled>F9P CSV</button>
+  <button id="dlPhone" type="button" disabled>휴대폰 CSV</button>
+  <button id="dlRtcm" type="button" disabled>RTCM 원본</button>
+  <button id="dlNmea" type="button" disabled>NMEA 원본</button>
+</fieldset>
+
+<script type="module">
+import { CSV_HEADER, EpochAssembler, ggaStatus, phoneRow, splitSentence } from './nmea.js';
+
+const $ = (id) => document.getElementById(id);
+const UBLOX_FILTERS = [0x01a9, 0x01a8, 0x01a7].map((productId) => ({ vendorId: 0x1546, productId }));
+const NTRIP_FIELDS = ['caster', 'mount', 'user']; // 비밀번호는 저장하지 않는다
+
+// ---------- 상태 ----------
+let usb = null;          // { dev, epIn, epOut }
+let writeChain = Promise.resolve();
+let ntripAbort = null;
+let rtcmTotal = 0;
+let gga = null;
+let rec = null;          // 녹화 중 버퍼
+let saved = null;        // 마지막 녹화 결과
+let wakeLock = null;
+
+const mode = () => document.querySelector('input[name=mode]:checked').value;
+const show = (id, text, isErr = false) => { $(id).textContent = text; $(id).classList.toggle('err', isErr); };
+
+for (const k of NTRIP_FIELDS) {
+  $(k).value = localStorage.getItem(`ntrip_${k}`) ?? '';
+  $(k).addEventListener('change', () => localStorage.setItem(`ntrip_${k}`, $(k).value));
+}
+
+// ---------- F9P (WebUSB) ----------
+function findBulkInterface(dev) {
+  for (const itf of dev.configuration.interfaces) {
+    for (const alt of itf.alternates) {
+      const epIn = alt.endpoints.find((e) => e.direction === 'in' && e.type === 'bulk');
+      if (epIn) return { number: itf.interfaceNumber, epIn, epOut: alt.endpoints.find((e) => e.direction === 'out' && e.type === 'bulk') };
+    }
+  }
+  throw new Error('bulk IN 통로를 찾지 못했습니다');
+}
+
+$('usbConnect').onclick = async () => {
+  try {
+    const dev = await navigator.usb.requestDevice({ filters: UBLOX_FILTERS });
+    await dev.open();
+    if (!dev.configuration) await dev.selectConfiguration(1);
+    const itf = findBulkInterface(dev);
+    await dev.claimInterface(itf.number);
+    usb = { dev, epIn: itf.epIn, epOut: itf.epOut };
+    $('usbConnect').disabled = true;
+    readUsb();
+  } catch (e) {
+    show('usbStatus', `연결 실패: ${e.message}`, true);
+  }
+};
+
+navigator.usb?.addEventListener('disconnect', (ev) => {
+  if (usb && ev.device === usb.dev) {
+    usb = null;
+    $('usbConnect').disabled = false;
+    show('usbStatus', 'F9P 연결이 끊겼습니다', true);
+  }
+});
+
+async function readUsb() {
+  const decoder = new TextDecoder('latin1');
+  let pending = '';
+  let lines = 0;
+  const { dev, epIn } = usb;
+  while (usb?.dev === dev) {
+    let r;
+    try {
+      r = await dev.transferIn(epIn.endpointNumber, epIn.packetSize);
+      if (r.status === 'stall') { await dev.clearHalt('in', epIn.endpointNumber); continue; }
+    } catch (e) {
+      if (usb?.dev === dev) show('usbStatus', `수신 오류: ${e.message}`, true);
+      return;
+    }
+    if (!r.data?.byteLength) continue;
+    pending += decoder.decode(r.data, { stream: true });
+    const parts = pending.split('\n');
+    pending = parts.pop();
+    for (const raw of parts) {
+      const line = raw.trim();
+      const f = splitSentence(line);
+      if (!f) continue;
+      lines++;
+      if (f[0] === 'GGA') gga = ggaStatus(f);
+      if (rec) {
+        rec.nmea.push(line + '\n');
+        const row = rec.assembler.push(f);
+        if (row) rec.f9p.push(row + '\n');
+      }
+    }
+    show('usbStatus', `연결됨 · 수신 문장 ${lines}\n` +
+      (gga ? `상태: ${gga.quality} · 위성 ${gga.sats || 0}개 · 보정 나이 ${gga.age || '-'}초` : 'GGA 대기 중'));
+  }
+}
+
+function sendToF9p(chunk) {
+  if (!usb?.epOut) return;
+  const { dev, epOut } = usb;
+  writeChain = writeChain.then(() => dev.transferOut(epOut.endpointNumber, chunk)).catch((e) => show('usbStatus', `보정 전달 오류: ${e.message}`, true));
+}
+
+// ---------- NTRIP (fetch) ----------
+$('ntripConnect').onclick = async () => {
+  if (ntripAbort) { ntripAbort.abort(); return; }
+  let url;
+  try {
+    url = new URL($('mount').value.replace(/^\//, ''), $('caster').value.replace(/\/?$/, '/'));
+  } catch {
+    show('ntripStatus', '캐스터 주소 형식이 잘못됐습니다', true);
+    return;
+  }
+  if (url.protocol !== 'https:') {
+    show('ntripStatus', 'https 주소만 가능합니다 (https 페이지는 http 접속이 브라우저에서 차단됨)', true);
+    return;
+  }
+  ntripAbort = new AbortController();
+  $('ntripConnect').textContent = '보정 끊기';
+  show('ntripStatus', '연결 중…');
+  try {
+    const res = await fetch(url, {
+      headers: { 'Ntrip-Version': 'Ntrip/2.0', Authorization: 'Basic ' + btoa(`${$('user').value}:${$('pass').value}`) },
+      signal: ntripAbort.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      rtcmTotal += value.byteLength;
+      if (rec) rec.rtcm.push(value);
+      if (mode() === 'rtk') sendToF9p(value);
+      show('ntripStatus', `수신 중 · 누적 ${rtcmTotal} bytes · ${mode() === 'rtk' ? 'F9P에 전달 중' : '기록만 (F9P에 전달 안 함)'}`);
+    }
+    show('ntripStatus', '캐스터가 연결을 닫았습니다', true);
+  } catch (e) {
+    const msg = e.name === 'AbortError' ? '연결 끊음'
+      : `연결 실패: ${e.message}\n(브라우저에서 접속하려면 캐스터가 https와 CORS를 허용해야 합니다)`;
+    show('ntripStatus', msg, e.name !== 'AbortError');
+  } finally {
+    ntripAbort = null;
+    $('ntripConnect').textContent = '보정 연결';
+  }
+};
+
+// ---------- 녹화 ----------
+function stamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+async function keepScreenOn() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 하면 그냥 진행 */ }
+}
+document.addEventListener('visibilitychange', () => { if (rec && document.visibilityState === 'visible') keepScreenOn(); });
+
+$('start').onclick = () => {
+  rec = {
+    stamp: stamp(new Date()), mode: mode(), assembler: new EpochAssembler(),
+    f9p: [CSV_HEADER], phone: [CSV_HEADER], rtcm: [], nmea: [], watch: null,
+  };
+  if ($('usePhone').checked && navigator.geolocation) {
+    rec.watch = navigator.geolocation.watchPosition(
+      (pos) => rec?.phone.push(phoneRow(pos) + '\n'),
+      (e) => show('recStatus', `휴대폰 GPS 오류: ${e.message}`, true),
+      { enableHighAccuracy: true, maximumAge: 0 });
+  }
+  keepScreenOn();
+  for (const el of document.querySelectorAll('input[name=mode], #usePhone, #start')) el.disabled = true;
+  $('stop').disabled = false;
+  tick();
+};
+
+function tick() {
+  if (!rec) return;
+  show('recStatus', `녹화 중 (${rec.mode === 'rtk' ? 'RTK 적용' : 'RTK 미적용'})\n` +
+    `F9P ${rec.f9p.length - 1}행 · 휴대폰 ${rec.phone.length - 1}행 · RTCM ${rec.rtcm.reduce((s, c) => s + c.byteLength, 0)} bytes`);
+  setTimeout(tick, 1000);
+}
+
+$('stop').onclick = () => {
+  const last = rec.assembler.flush();
+  if (last) rec.f9p.push(last + '\n');
+  if (rec.watch !== null) navigator.geolocation.clearWatch(rec.watch);
+  wakeLock?.release();
+  wakeLock = null;
+  saved = rec;
+  rec = null;
+  for (const el of document.querySelectorAll('input[name=mode], #usePhone, #start')) el.disabled = false;
+  $('stop').disabled = true;
+  for (const id of ['dlF9p', 'dlPhone', 'dlRtcm', 'dlNmea']) $(id).disabled = false;
+  show('recStatus', `녹화 종료 · F9P ${saved.f9p.length - 1}행 · 휴대폰 ${saved.phone.length - 1}행 — 아래 버튼으로 파일을 받으세요`);
+};
+
+function download(name, parts, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(parts, { type }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+}
+
+$('dlF9p').onclick = () => download(`f9p_${saved.mode}_${saved.stamp}.csv`, saved.f9p, 'text/csv');
+$('dlPhone').onclick = () => download(`phone_${saved.stamp}.csv`, saved.phone, 'text/csv');
+$('dlRtcm').onclick = () => download(`rtcm_${saved.stamp}.rtcm`, saved.rtcm, 'application/octet-stream');
+$('dlNmea').onclick = () => download(`nmea_${saved.stamp}.nmea`, saved.nmea, 'text/plain');
+
+// 녹화 중이거나 받지 않은 결과가 있으면 페이지를 닫기 전에 경고
+window.addEventListener('beforeunload', (e) => { if (rec || saved) e.preventDefault(); });
+
+if (!navigator.usb) show('usbStatus', '이 브라우저는 WebUSB를 지원하지 않습니다. Android Chrome을 쓰세요.', true);
+</script>
+</body>
+</html>
