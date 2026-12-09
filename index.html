@@ -18,7 +18,7 @@
 </style>
 </head>
 <body>
-<h1>GNSS Recorder</h1>
+<h1>GNSS Recorder <small>v3</small></h1>
 
 <fieldset>
   <legend>1. F9P 연결 (USB OTG)</legend>
@@ -107,8 +107,12 @@ $('usbConnect').onclick = async () => {
     $('usbConnect').disabled = true;
     readUsb();
   } catch (e) {
+    // 원인 파악용: 인터페이스 목록과 각 인터페이스의 점유 상태를 보여준다
+    const itfs = dev?.configuration?.interfaces.map((i) =>
+      `#${i.interfaceNumber}(class ${i.alternate.interfaceClass}, ${i.claimed ? '잡힘' : '안 잡힘'})`).join(' ') ?? '-';
+    show('usbStatus', `연결 실패: ${e.name}: ${e.message}
+인터페이스: ${itfs}`, true);
     await dev?.close().catch(() => {}); // 다음 시도가 열린 상태에 막히지 않도록
-    show('usbStatus', `연결 실패: ${e.message}`, true);
   }
 };
 
