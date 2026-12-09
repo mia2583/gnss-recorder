@@ -95,16 +95,19 @@ function findBulkInterface(dev) {
 }
 
 $('usbConnect').onclick = async () => {
+  let dev;
   try {
-    const dev = await navigator.usb.requestDevice({ filters: UBLOX_FILTERS });
+    dev = await navigator.usb.requestDevice({ filters: UBLOX_FILTERS });
     await dev.open();
-    if (!dev.configuration) await dev.selectConfiguration(1);
+    // 설정을 항상 다시 골라야 안드로이드에서 인터페이스를 잡을 수 있다 (USBTE와 같은 순서)
+    await dev.selectConfiguration(1);
     const itf = findBulkInterface(dev);
     await dev.claimInterface(itf.number);
     usb = { dev, epIn: itf.epIn, epOut: itf.epOut };
     $('usbConnect').disabled = true;
     readUsb();
   } catch (e) {
+    await dev?.close().catch(() => {}); // 다음 시도가 열린 상태에 막히지 않도록
     show('usbStatus', `연결 실패: ${e.message}`, true);
   }
 };
