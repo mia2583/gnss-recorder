@@ -70,6 +70,7 @@ final class Recorder {
     private volatile Thread ntripThread;
     private volatile Socket ntripSocket;
     private long rtcmTotal;
+    private volatile String phoneGga; // F9P 위치가 없을 때 캐스터에 대신 보낼 휴대폰 위치
 
     // ---------- 녹화 ----------
     private Session rec;
@@ -295,8 +296,19 @@ final class Recorder {
     // =====================================================================
 
     /** 캐스터에 접속해 보정 데이터를 받는다. 끊기면 5초 뒤 다시 접속한다. */
-    void startNtrip(String host, int port, String mount, String user, String pass) {
+    void startNtrip(Context ctx, String host, int port, String mount, String user, String pass) {
         stopNtrip();
+        // VRS는 대략적인 위치만 있으면 되므로 녹화 전이라도 휴대폰의 마지막 위치를 GGA로 쓸 수 있게 해 둔다
+        if (ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            LocationManager lm = ctx.getSystemService(LocationManager.class);
+            for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+                Location l = lm.getLastKnownLocation(p);
+                if (l != null) {
+                    setPhoneGga(l);
+                    break;
+                }
+            }
+        }
         Thread t = new Thread(() -> ntripLoop(host, port, mount, user, pass), "ntrip");
         ntripThread = t;
         t.start();
@@ -365,6 +377,7 @@ final class Recorder {
             } else {
                 return explain(first);
             }
+            setNtrip("접속됨 · 보정 데이터 대기 중" + (ggaSource() == null ? " (보낼 위치가 아직 없음)" : ""), false);
 
             byte[] buf = new byte[4096];
             long lastData = System.currentTimeMillis();
@@ -383,7 +396,7 @@ final class Recorder {
                     onRtcm(buf, n);
                 } else if (now - lastData > NTRIP_IDLE_LIMIT_MS) {
                     return NTRIP_IDLE_LIMIT_MS / 1000 + "초 동안 보정 데이터가 없습니다"
-                            + (lastGga == null ? " (F9P 위치가 없어 GGA를 못 보냄)" : "");
+                            + (ggaSource() == null ? " (F9P · 휴대폰 위치가 없어 GGA를 못 보냄)" : "");
                 }
                 if (now - lastGgaSent > GGA_INTERVAL_MS) {
                     sendGga(out);
@@ -402,13 +415,23 @@ final class Recorder {
         return "캐스터 응답: " + first;
     }
 
-    /** 위치가 잡힌 GGA만 캐스터에 보낸다. */
-    private void sendGga(OutputStream out) throws IOException {
+    /** 캐스터에 보낼 GGA: 위치가 잡힌 F9P GGA, 없으면 휴대폰 위치, 둘 다 없으면 null. */
+    private String ggaSource() {
         String g = lastGga;
         String[] f = g == null ? null : Nmea.split(g);
-        if (f == null || f.length < 7 || f[6].isEmpty() || f[6].equals("0")) return;
+        if (f != null && f.length >= 7 && !f[6].isEmpty() && !f[6].equals("0")) return g;
+        return phoneGga;
+    }
+
+    private void sendGga(OutputStream out) throws IOException {
+        String g = ggaSource();
+        if (g == null) return;
         out.write((g + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
         out.flush();
+    }
+
+    private void setPhoneGga(Location l) {
+        phoneGga = Nmea.gga(l.getTime(), l.getLatitude(), l.getLongitude(), l.hasAltitude() ? l.getAltitude() : 0);
     }
 
     private void onRtcm(byte[] buf, int n) {
@@ -590,6 +613,7 @@ final class Recorder {
     }
 
     private synchronized void onPhoneLocation(Location l) {
+        setPhoneGga(l);
         if (rec == null || rec.phone == null) return;
         String row = Nmea.phoneRow(l.getTime(), l.getLatitude(), l.getLongitude(),
                 l.hasAccuracy() ? l.getAccuracy() : null, l.hasSpeed() ? l.getSpeed() : null,

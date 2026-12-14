@@ -184,7 +184,7 @@ public class MainActivity extends Activity {
                 return;
             }
             saveFields();
-            r.startNtrip(text(host), p, text(mount).replaceFirst("^/", ""), text(user), pass.getText().toString());
+            r.startNtrip(this, text(host), p, text(mount).replaceFirst("^/", ""), text(user), pass.getText().toString());
         }
         refresh();
     }

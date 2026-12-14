@@ -122,6 +122,23 @@ final class Nmea {
         return String.join(",", formatT(timeMs), plain(lat), plain(lon), plain(accuracy), plain(speed), plain(bearing));
     }
 
+    /** 휴대폰 위치 → 캐스터에 보낼 GGA. VRS는 대략적인 위치만 쓰므로 품질 1 · 위성 10 · HDOP 1.0으로 채운다. */
+    static String gga(long timeMs, double lat, double lon, double alt) {
+        long s = Math.floorMod(timeMs / 1000, 86400L);
+        String body = String.format(Locale.US, "GPGGA,%02d%02d%02d.00,%s,%s,%s,%s,1,10,1.0,%.1f,M,0.0,M,,",
+                s / 3600, s / 60 % 60, s % 60, degMin(Math.abs(lat), 2), lat < 0 ? "S" : "N",
+                degMin(Math.abs(lon), 3), lon < 0 ? "W" : "E", alt);
+        int cs = 0;
+        for (char ch : body.toCharArray()) cs ^= ch;
+        return String.format("$%s*%02X", body, cs);
+    }
+
+    /** 십진수 도 → NMEA 도·분(ddmm.mmmmm). 1e-5분 정수로 반올림해 59.999995분이 60.00000분이 되지 않게 한다. */
+    private static String degMin(double deg, int width) {
+        long u = Math.round(deg * 60 * 100_000);
+        return String.format(Locale.US, "%0" + width + "d%02d.%05d", u / 6_000_000, u / 100_000 % 60, u % 100_000);
+    }
+
     /** 지수 표기(1.0E-4) 없이 숫자를 쓴다. float은 float 그대로의 짧은 표기(3.3)를 쓴다. */
     private static String plain(Number v) {
         return v == null ? "" : new BigDecimal(v.toString()).toPlainString();
