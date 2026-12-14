@@ -16,6 +16,7 @@ import android.location.GnssClock;
 import android.location.GnssMeasurement;
 import android.location.GnssMeasurementRequest;
 import android.location.GnssMeasurementsEvent;
+import android.location.GnssNavigationMessage;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -77,6 +78,9 @@ final class Recorder {
     private String lastResult;
     private LocationListener locationListener;
     private GnssMeasurementsEvent.Callback rawCallback;
+    private GnssNavigationMessage.Callback navCallback;
+    /** 궤도 메시지 type 상위 바이트 → 위성 시스템 이름 (GnssNavigationMessage.TYPE_*). */
+    private static final String[] NAV_SYSTEMS = {"?", "GPS", "SBAS", "GLONASS", "QZSS", "BeiDou", "Galileo", "IRNSS"};
 
     /** GnssLogger(Google)의 Raw 열 순서. 같은 형식이라 RINEX 변환 도구를 그대로 쓸 수 있다. */
     private static final String RAW_HEADER = "# Raw,utcTimeMillis,TimeNanos,LeapSecond,TimeUncertaintyNanos,FullBiasNanos,"
@@ -117,6 +121,11 @@ final class Recorder {
         int rawAdr;
         Boolean fullTracking;
         String rawNote;
+        // 궤도 메시지(위성이 방송하는 원본 비트): 시스템별 건수
+        final OutputStream nav;
+        final long[] navCount = new long[NAV_SYSTEMS.length];
+        long lastNavMs;
+        String navNote;
 
         Session(ContentResolver r, boolean rtk, boolean usePhone) throws IOException {
             this.rtk = rtk;
@@ -125,6 +134,7 @@ final class Recorder {
             f9p = open(r, "f9p_" + (rtk ? "rtk" : "nortk") + "_" + stamp + ".csv", "text/csv");
             phone = usePhone ? open(r, "phone_" + stamp + ".csv", "text/csv") : null;
             raw = usePhone ? open(r, "raw_" + stamp + ".txt", "text/plain") : null;
+            nav = usePhone ? open(r, "nav_" + stamp + ".txt", "text/plain") : null;
             rtcm = open(r, "rtcm_" + stamp + ".rtcm", "application/octet-stream");
             nmea = open(r, "nmea_" + stamp + ".nmea", "application/octet-stream");
             f9p.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
@@ -132,6 +142,11 @@ final class Recorder {
             if (raw != null) {
                 raw.write(("# gnss-recorder raw GNSS measurements. Manufacturer: " + Build.MANUFACTURER + " Model: "
                         + Build.MODEL + " Android: " + Build.VERSION.RELEASE + "\n" + RAW_HEADER)
+                        .getBytes(StandardCharsets.US_ASCII));
+            }
+            if (nav != null) {
+                // GnssLogger Nav 형식. Data는 메시지 원본 바이트를 부호 있는 십진수로 나열한다
+                nav.write("# Nav,utcTimeMillis,Svid,Type,Status,MessageId,Sub-messageId,Data(Bytes)\n"
                         .getBytes(StandardCharsets.US_ASCII));
             }
         }
@@ -149,11 +164,11 @@ final class Recorder {
         }
 
         void flushAll() throws IOException {
-            for (OutputStream os : new OutputStream[]{f9p, phone, raw, rtcm, nmea}) if (os != null) os.flush();
+            for (OutputStream os : new OutputStream[]{f9p, phone, raw, nav, rtcm, nmea}) if (os != null) os.flush();
         }
 
         void closeAll() {
-            for (OutputStream os : new OutputStream[]{f9p, phone, raw, rtcm, nmea}) {
+            for (OutputStream os : new OutputStream[]{f9p, phone, raw, nav, rtcm, nmea}) {
                 try {
                     if (os != null) os.close();
                 } catch (IOException ignored) {
@@ -436,8 +451,10 @@ final class Recorder {
 
     private void onRtcm(byte[] buf, int n) {
         rtcmTotal += n;
+        boolean recorded;
         synchronized (this) {
-            if (rec != null) {
+            recorded = rec != null;
+            if (recorded) {
                 try {
                     rec.rtcm.write(buf, 0, n);
                     rec.rtcmBytes += n;
@@ -446,9 +463,12 @@ final class Recorder {
                 }
             }
         }
-        boolean forward = forwardToF9p;
+        // 휴대폰 GPS 칩에는 보정을 넣을 수 없으므로, 갈 곳은 F9P와 파일 두 곳뿐이다
+        boolean f9p = usbConnected();
+        boolean forward = forwardToF9p && f9p;
         if (forward) sendToF9p(buf, n);
-        setNtrip("수신 중 · 누적 " + rtcmTotal + " bytes · " + (forward ? "F9P에 전달 중" : "기록만 (F9P에 전달 안 함)"), false);
+        setNtrip("수신 중 · 누적 " + rtcmTotal + " bytes · " + (forward ? "F9P에 전달 중" : f9p ? "F9P에 전달 안 함" : "F9P 없음")
+                + " · " + (recorded ? "파일에 기록 중" : "녹화 안 함 (파일 기록 없음)"), false);
     }
 
     private static String readLine(InputStream in) throws IOException {
@@ -491,9 +511,13 @@ final class Recorder {
             lm.unregisterGnssMeasurementsCallback(rawCallback);
             rawCallback = null;
         }
+        if (navCallback != null) {
+            lm.unregisterGnssNavigationMessageCallback(navCallback);
+            navCallback = null;
+        }
         rec.closeAll();
         lastResult = "녹화 종료 · " + duration(rec) + " · F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows
-                + "행 · RTCM " + rec.rtcmBytes + " bytes · ADR " + rec.adrTotal + "건"
+                + "행 · RTCM " + rec.rtcmBytes + " bytes · ADR " + rec.adrTotal + "건 · 궤도 메시지 " + navTotal(rec) + "건"
                 + "\n저장 위치: 내 파일 > 다운로드 > gnss-recorder";
         rec = null;
         ctx.stopService(new Intent(ctx, RecorderService.class));
@@ -550,6 +574,39 @@ final class Recorder {
             ok = lm.registerGnssMeasurementsCallback(rawCallback, new Handler(Looper.getMainLooper()));
         }
         if (!ok) rec.rawNote = "원시 측정값을 등록하지 못했습니다";
+
+        navCallback = new GnssNavigationMessage.Callback() {
+            @Override
+            public void onGnssNavigationMessageReceived(GnssNavigationMessage m) {
+                onNav(m);
+            }
+
+            @Override
+            public void onStatusChanged(int status) {
+                onNavStatus(status);
+            }
+        };
+        if (!lm.registerGnssNavigationMessageCallback(navCallback, new Handler(Looper.getMainLooper()))) {
+            rec.navNote = "궤도 메시지를 등록하지 못했습니다";
+        }
+    }
+
+    private synchronized void onNav(GnssNavigationMessage m) {
+        if (rec == null || rec.nav == null) return;
+        StringBuilder sb = new StringBuilder("Nav,").append(System.currentTimeMillis()).append(',').append(m.getSvid())
+                .append(',').append(m.getType()).append(',').append(m.getStatus()).append(',').append(m.getMessageId())
+                .append(',').append(m.getSubmessageId());
+        for (byte b : m.getData()) sb.append(',').append(b);
+        write(rec.nav, sb.append('\n').toString());
+        int sys = m.getType() >> 8;
+        rec.navCount[sys > 0 && sys < NAV_SYSTEMS.length ? sys : 0]++;
+        rec.lastNavMs = SystemClock.elapsedRealtime();
+    }
+
+    private synchronized void onNavStatus(int status) {
+        if (rec == null) return;
+        if (status == GnssNavigationMessage.Callback.STATUS_NOT_SUPPORTED) rec.navNote = "이 기기는 궤도 메시지를 지원하지 않습니다";
+        else if (status == GnssNavigationMessage.Callback.STATUS_LOCATION_DISABLED) rec.navNote = "위치(GPS)가 꺼져 있습니다";
     }
 
     private synchronized void onRaw(GnssMeasurementsEvent e) {
@@ -650,6 +707,7 @@ final class Recorder {
                 + "F9P    : " + (rec.lastF9p != null ? latest(rec.lastF9p) : "위치 없음" + (g != null ? " (" + g + ")" : "")) + "\n"
                 + "휴대폰 : " + (rec.lastPhone != null ? latest(rec.lastPhone) : !rec.usePhone ? "기록 안 함" : "위치 대기 중") + "\n"
                 + "원시측정: " + rawText(rec) + "\n"
+                + "궤도메시지: " + navText(rec) + "\n"
                 + "F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows + "행 · RTCM " + rec.rtcmBytes + " bytes"
                 + (rec.note != null ? "\n" + rec.note : "");
     }
@@ -658,6 +716,24 @@ final class Recorder {
     private static String duration(Session s) {
         long sec = (SystemClock.elapsedRealtime() - s.startMs) / 1000;
         return String.format(Locale.US, "%d분 %02d초", sec / 60, sec % 60);
+    }
+
+    private static long navTotal(Session s) {
+        long n = 0;
+        for (long c : s.navCount) n += c;
+        return n;
+    }
+
+    /** 궤도 메시지: 시스템별 누적 건수 · 받은 지 몇 초. 아직 없으면 대기 또는 미지원 안내. */
+    private static String navText(Session s) {
+        if (s.nav == null) return "기록 안 함";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.navCount.length; i++) {
+            if (s.navCount[i] > 0) sb.append(sb.length() > 0 ? " · " : "").append(NAV_SYSTEMS[i]).append(' ').append(s.navCount[i]);
+        }
+        if (sb.length() == 0) return s.navNote != null ? s.navNote : "대기 중 (위성 신호가 강해야 들어옴)";
+        sb.append(String.format(Locale.US, " · %.1f초 전", (SystemClock.elapsedRealtime() - s.lastNavMs) / 1000.0));
+        return sb.toString();
     }
 
     /** 마지막 원시 측정값 묶음: 위성 수 · ADR 유효 위성 수 · 받은 지 몇 초. */

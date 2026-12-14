@@ -31,6 +31,7 @@ Android Chrome에서 USB OTG로 연결한 u-blox F9P의 위치, 휴대폰 자체
 | `f9p_<rtk\|nortk>_<시각>.csv` | F9P 위치 `t,lat,lon,accuracy,speed,heading` |
 | `phone_<시각>.csv` | 휴대폰 위치 (같은 형식) |
 | `raw_<시각>.txt` | (앱만) 휴대폰 GNSS 원시 측정값. GnssLogger `Raw` 열 형식이라 의사거리 · ADR(반송파 위상) · 도플러가 들어 있다 |
+| `nav_<시각>.txt` | (앱만) 휴대폰이 받은 위성 궤도 메시지 원본 (GnssLogger `Nav` 형식). 기기가 지원할 때만 채워진다 |
 | `rtcm_<시각>.rtcm` | NTRIP으로 받은 RTCM 원본 바이트 |
 | `nmea_<시각>.nmea` | F9P NMEA 원본 (RTK 고정 여부 등 확인용) |
 
