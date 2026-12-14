@@ -12,13 +12,20 @@ import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.location.GnssClock;
+import android.location.GnssMeasurement;
+import android.location.GnssMeasurementRequest;
+import android.location.GnssMeasurementsEvent;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 
 import java.io.BufferedInputStream;
@@ -68,6 +75,18 @@ final class Recorder {
     private Session rec;
     private String lastResult;
     private LocationListener locationListener;
+    private GnssMeasurementsEvent.Callback rawCallback;
+
+    /** GnssLogger(Google)의 Raw 열 순서. 같은 형식이라 RINEX 변환 도구를 그대로 쓸 수 있다. */
+    private static final String RAW_HEADER = "# Raw,utcTimeMillis,TimeNanos,LeapSecond,TimeUncertaintyNanos,FullBiasNanos,"
+            + "BiasNanos,BiasUncertaintyNanos,DriftNanosPerSecond,DriftUncertaintyNanosPerSecond,"
+            + "HardwareClockDiscontinuityCount,Svid,TimeOffsetNanos,State,ReceivedSvTimeNanos,"
+            + "ReceivedSvTimeUncertaintyNanos,Cn0DbHz,PseudorangeRateMetersPerSecond,"
+            + "PseudorangeRateUncertaintyMetersPerSecond,AccumulatedDeltaRangeState,AccumulatedDeltaRangeMeters,"
+            + "AccumulatedDeltaRangeUncertaintyMeters,CarrierFrequencyHz,CarrierCycles,CarrierPhase,"
+            + "CarrierPhaseUncertainty,MultipathIndicator,SnrInDb,ConstellationType,AgcDb,BasebandCn0DbHz,"
+            + "FullInterSignalBiasNanos,FullInterSignalBiasUncertaintyNanos,SatelliteInterSignalBiasNanos,"
+            + "SatelliteInterSignalBiasUncertaintyNanos,CodeType,ChipsetElapsedRealtimeNanos\n";
 
     private Recorder() {
     }
@@ -76,9 +95,11 @@ final class Recorder {
     private static final class Session {
         final boolean rtk;
         final boolean usePhone;
+        final long startMs = SystemClock.elapsedRealtime();
         final Nmea.EpochAssembler assembler = new Nmea.EpochAssembler();
         final OutputStream f9p;
         final OutputStream phone;
+        final OutputStream raw;
         final OutputStream rtcm;
         final OutputStream nmea;
         long f9pRows;
@@ -87,6 +108,14 @@ final class Recorder {
         String lastF9p;
         String lastPhone;
         String note;
+        // 원시 측정값: 마지막 묶음의 위성 수 · ADR 유효 수, 누적 ADR 유효 건수
+        long rawEpochs;
+        long adrTotal;
+        long lastRawMs;
+        int rawSats;
+        int rawAdr;
+        Boolean fullTracking;
+        String rawNote;
 
         Session(ContentResolver r, boolean rtk, boolean usePhone) throws IOException {
             this.rtk = rtk;
@@ -94,10 +123,16 @@ final class Recorder {
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             f9p = open(r, "f9p_" + (rtk ? "rtk" : "nortk") + "_" + stamp + ".csv", "text/csv");
             phone = usePhone ? open(r, "phone_" + stamp + ".csv", "text/csv") : null;
+            raw = usePhone ? open(r, "raw_" + stamp + ".txt", "text/plain") : null;
             rtcm = open(r, "rtcm_" + stamp + ".rtcm", "application/octet-stream");
             nmea = open(r, "nmea_" + stamp + ".nmea", "application/octet-stream");
             f9p.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
             if (phone != null) phone.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
+            if (raw != null) {
+                raw.write(("# gnss-recorder raw GNSS measurements. Manufacturer: " + Build.MANUFACTURER + " Model: "
+                        + Build.MODEL + " Android: " + Build.VERSION.RELEASE + "\n" + RAW_HEADER)
+                        .getBytes(StandardCharsets.US_ASCII));
+            }
         }
 
         /** 다운로드/gnss-recorder 폴더에 새 파일을 만든다. 녹화 중에도 계속 써서 앱이 죽어도 앞부분은 남는다. */
@@ -113,11 +148,11 @@ final class Recorder {
         }
 
         void flushAll() throws IOException {
-            for (OutputStream os : new OutputStream[]{f9p, phone, rtcm, nmea}) if (os != null) os.flush();
+            for (OutputStream os : new OutputStream[]{f9p, phone, raw, rtcm, nmea}) if (os != null) os.flush();
         }
 
         void closeAll() {
-            for (OutputStream os : new OutputStream[]{f9p, phone, rtcm, nmea}) {
+            for (OutputStream os : new OutputStream[]{f9p, phone, raw, rtcm, nmea}) {
                 try {
                     if (os != null) os.close();
                 } catch (IOException ignored) {
@@ -424,13 +459,19 @@ final class Recorder {
         if (rec == null) return;
         String last = rec.assembler.flush();
         if (last != null) addF9pRow(last);
+        LocationManager lm = ctx.getSystemService(LocationManager.class);
         if (locationListener != null) {
-            ctx.getSystemService(LocationManager.class).removeUpdates(locationListener);
+            lm.removeUpdates(locationListener);
             locationListener = null;
         }
+        if (rawCallback != null) {
+            lm.unregisterGnssMeasurementsCallback(rawCallback);
+            rawCallback = null;
+        }
         rec.closeAll();
-        lastResult = "녹화 종료 · F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows + "행 · RTCM " + rec.rtcmBytes
-                + " bytes\n저장 위치: 내 파일 > 다운로드 > gnss-recorder";
+        lastResult = "녹화 종료 · " + duration(rec) + " · F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows
+                + "행 · RTCM " + rec.rtcmBytes + " bytes · ADR " + rec.adrTotal + "건"
+                + "\n저장 위치: 내 파일 > 다운로드 > gnss-recorder";
         rec = null;
         ctx.stopService(new Intent(ctx, RecorderService.class));
     }
@@ -463,8 +504,89 @@ final class Recorder {
             public void onProviderDisabled(String provider) {
             }
         };
-        ctx.getSystemService(LocationManager.class)
-                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 0, 0, locationListener, Looper.getMainLooper());
+        LocationManager lm = ctx.getSystemService(LocationManager.class);
+        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0, 0, locationListener, Looper.getMainLooper());
+
+        rawCallback = new GnssMeasurementsEvent.Callback() {
+            @Override
+            public void onGnssMeasurementsReceived(GnssMeasurementsEvent e) {
+                onRaw(e);
+            }
+
+            @Override
+            public void onStatusChanged(int status) {
+                onRawStatus(status);
+            }
+        };
+        boolean ok;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // 개발자 옵션 "전체 GNSS 측정 강제" 대신 앱이 직접 요청한다. 꺼져 있으면 듀티 사이클 때문에 ADR이 자주 끊긴다
+            GnssMeasurementRequest req = new GnssMeasurementRequest.Builder().setFullTracking(true).build();
+            ok = lm.registerGnssMeasurementsCallback(req, ctx.getMainExecutor(), rawCallback);
+        } else {
+            ok = lm.registerGnssMeasurementsCallback(rawCallback, new Handler(Looper.getMainLooper()));
+        }
+        if (!ok) rec.rawNote = "원시 측정값을 등록하지 못했습니다";
+    }
+
+    private synchronized void onRaw(GnssMeasurementsEvent e) {
+        if (rec == null || rec.raw == null) return;
+        GnssClock clock = e.getClock();
+        long utc = System.currentTimeMillis();
+        int adr = 0;
+        StringBuilder sb = new StringBuilder();
+        for (GnssMeasurement m : e.getMeasurements()) {
+            sb.append(rawLine(utc, clock, m)).append('\n');
+            if ((m.getAccumulatedDeltaRangeState() & GnssMeasurement.ADR_STATE_VALID) != 0) adr++;
+        }
+        write(rec.raw, sb.toString());
+        rec.rawEpochs++;
+        rec.lastRawMs = SystemClock.elapsedRealtime();
+        rec.rawSats = e.getMeasurements().size();
+        rec.rawAdr = adr;
+        rec.adrTotal += adr;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) rec.fullTracking = e.isFullTracking();
+    }
+
+    private synchronized void onRawStatus(int status) {
+        if (rec == null) return;
+        if (status == GnssMeasurementsEvent.Callback.STATUS_NOT_SUPPORTED) rec.rawNote = "이 기기는 원시 측정값을 지원하지 않습니다";
+        else if (status == GnssMeasurementsEvent.Callback.STATUS_LOCATION_DISABLED) rec.rawNote = "위치(GPS)가 꺼져 있습니다";
+        else if (status == GnssMeasurementsEvent.Callback.STATUS_NOT_ALLOWED) rec.rawNote = "원시 측정값 권한이 없습니다";
+    }
+
+    /** 측정값 하나 → GnssLogger Raw 한 줄. 값이 없으면 빈 칸. */
+    @SuppressWarnings("deprecation") // AGC는 API 33부터 다른 API로 옮겨졌지만 GnssLogger 열을 맞추려고 쓴다
+    private static String rawLine(long utc, GnssClock c, GnssMeasurement m) {
+        boolean api30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
+        return String.join(",", "Raw", String.valueOf(utc), String.valueOf(c.getTimeNanos()),
+                c.hasLeapSecond() ? String.valueOf(c.getLeapSecond()) : "",
+                c.hasTimeUncertaintyNanos() ? String.valueOf(c.getTimeUncertaintyNanos()) : "",
+                c.hasFullBiasNanos() ? String.valueOf(c.getFullBiasNanos()) : "",
+                c.hasBiasNanos() ? String.valueOf(c.getBiasNanos()) : "",
+                c.hasBiasUncertaintyNanos() ? String.valueOf(c.getBiasUncertaintyNanos()) : "",
+                c.hasDriftNanosPerSecond() ? String.valueOf(c.getDriftNanosPerSecond()) : "",
+                c.hasDriftUncertaintyNanosPerSecond() ? String.valueOf(c.getDriftUncertaintyNanosPerSecond()) : "",
+                String.valueOf(c.getHardwareClockDiscontinuityCount()),
+                String.valueOf(m.getSvid()), String.valueOf(m.getTimeOffsetNanos()), String.valueOf(m.getState()),
+                String.valueOf(m.getReceivedSvTimeNanos()), String.valueOf(m.getReceivedSvTimeUncertaintyNanos()),
+                String.valueOf(m.getCn0DbHz()), String.valueOf(m.getPseudorangeRateMetersPerSecond()),
+                String.valueOf(m.getPseudorangeRateUncertaintyMetersPerSecond()),
+                String.valueOf(m.getAccumulatedDeltaRangeState()), String.valueOf(m.getAccumulatedDeltaRangeMeters()),
+                String.valueOf(m.getAccumulatedDeltaRangeUncertaintyMeters()),
+                m.hasCarrierFrequencyHz() ? String.valueOf(m.getCarrierFrequencyHz()) : "",
+                "", "", "", // CarrierCycles · CarrierPhase · CarrierPhaseUncertainty: 폐기된 값이라 비운다 (ADR이 대신한다)
+                String.valueOf(m.getMultipathIndicator()),
+                m.hasSnrInDb() ? String.valueOf(m.getSnrInDb()) : "",
+                String.valueOf(m.getConstellationType()),
+                m.hasAutomaticGainControlLevelDb() ? String.valueOf(m.getAutomaticGainControlLevelDb()) : "",
+                api30 && m.hasBasebandCn0DbHz() ? String.valueOf(m.getBasebandCn0DbHz()) : "",
+                api30 && m.hasFullInterSignalBiasNanos() ? String.valueOf(m.getFullInterSignalBiasNanos()) : "",
+                api30 && m.hasFullInterSignalBiasUncertaintyNanos() ? String.valueOf(m.getFullInterSignalBiasUncertaintyNanos()) : "",
+                api30 && m.hasSatelliteInterSignalBiasNanos() ? String.valueOf(m.getSatelliteInterSignalBiasNanos()) : "",
+                api30 && m.hasSatelliteInterSignalBiasUncertaintyNanos() ? String.valueOf(m.getSatelliteInterSignalBiasUncertaintyNanos()) : "",
+                m.hasCodeType() ? m.getCodeType() : "",
+                c.hasElapsedRealtimeNanos() ? String.valueOf(c.getElapsedRealtimeNanos()) : "");
     }
 
     private synchronized void onPhoneLocation(Location l) {
@@ -500,11 +622,29 @@ final class Recorder {
             rec.note = "파일 쓰기 실패: " + e.getMessage();
         }
         String g = ggaText;
-        return "녹화 중 (" + (rec.rtk ? "RTK 적용" : "RTK 미적용") + ")\n"
+        return "녹화 중 (" + (rec.rtk ? "RTK 적용" : "RTK 미적용") + ") · " + duration(rec) + "\n"
                 + "F9P    : " + (rec.lastF9p != null ? latest(rec.lastF9p) : "위치 없음" + (g != null ? " (" + g + ")" : "")) + "\n"
                 + "휴대폰 : " + (rec.lastPhone != null ? latest(rec.lastPhone) : !rec.usePhone ? "기록 안 함" : "위치 대기 중") + "\n"
+                + "원시측정: " + rawText(rec) + "\n"
                 + "F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows + "행 · RTCM " + rec.rtcmBytes + " bytes"
                 + (rec.note != null ? "\n" + rec.note : "");
+    }
+
+    /** 녹화 경과 시간 "12분 34초". */
+    private static String duration(Session s) {
+        long sec = (SystemClock.elapsedRealtime() - s.startMs) / 1000;
+        return String.format(Locale.US, "%d분 %02d초", sec / 60, sec % 60);
+    }
+
+    /** 마지막 원시 측정값 묶음: 위성 수 · ADR 유효 위성 수 · 받은 지 몇 초. */
+    private static String rawText(Session s) {
+        if (s.raw == null) return "기록 안 함";
+        if (s.rawEpochs == 0) return s.rawNote != null ? s.rawNote : "측정값 대기 중";
+        double ago = (SystemClock.elapsedRealtime() - s.lastRawMs) / 1000.0;
+        return String.format(Locale.US, "위성 %d · ADR 유효 %d · %.1f초 전 · ADR 누적 %d건%s",
+                s.rawSats, s.rawAdr, ago, s.adrTotal,
+                s.fullTracking == null ? "" : s.fullTracking ? " · 전체 추적" : " · 전체 추적 꺼짐(ADR 끊길 수 있음)")
+                + (s.rawNote != null ? " · " + s.rawNote : "");
     }
 
     /** CSV 행 → "위도, 경도 (±정확도 m) · n초 전". */

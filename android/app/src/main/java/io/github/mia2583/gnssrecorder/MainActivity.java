@@ -283,7 +283,7 @@ public class MainActivity extends Activity {
 
         section(col, "3. 녹화");
         usePhone = new CheckBox(this);
-        usePhone.setText("휴대폰 자체 GPS도 기록");
+        usePhone.setText("휴대폰 자체 GPS · 원시 측정값(ADR)도 기록");
         usePhone.setChecked(true);
         col.addView(usePhone);
         LinearLayout row = new LinearLayout(this);
