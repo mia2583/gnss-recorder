@@ -13,6 +13,7 @@ Android Chrome에서 USB OTG로 연결한 u-blox F9P의 위치, 휴대폰 자체
 3. F9P를 OTG로 꽂고 **F9P 연결** → USB 권한 허용.
 4. (선택) 캐스터 정보를 넣고 **보정 연결**. 처음에는 서울시 캐스터(`gnss.eseoul.go.kr:2101`, `SONP-RTCM32`, `seoul`/`seoul`)가 채워져 있다.
 5. **녹화 시작** → **녹화 종료**. 파일은 녹화 중 바로 `내 파일 > 다운로드 > gnss-recorder`에 쓰인다 (형식은 아래 파일 표와 같다).
+6. 휴대폰 원시 측정값을 같이 기록했으면, 녹화를 끝낸 뒤 앱이 그 녹화(원시 측정값 · 궤도 메시지 · RTCM)만으로 최종 위치를 계산해 보여 준다. 계산에 걸린 시간도 함께 나온다. **GT 위도, 경도**를 넣어 두면 GT와의 수평 오차와 휴대폰 칩셋 위치의 오차도 함께 나온다. 방법: GPS · Galileo · BeiDou · GLONASS 의사거리 + RTCM 의사거리 보정으로 epoch마다 위치를 구하고, 처음 1분을 버린 뒤 수평 기하 중앙값을 최종 위치로 쓴다.
 
 `android/`가 바뀌어 `main`에 푸시되면 GitHub Actions가 APK를 빌드해 `android-latest` 릴리스를 바꾼다.
 서명 키 비밀값(`KEYSTORE_B64`, `KEYSTORE_PASSWORD`)이 없으면 디버그 키로 서명되어, 업데이트할 때 기존 앱을 지우고 다시 설치해야 한다.

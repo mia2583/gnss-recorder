@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private EditText mount;
     private EditText user;
     private EditText pass;
+    private EditText gt;
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -201,7 +202,9 @@ public class MainActivity extends Activity {
     }
 
     private void onStopRecording() {
-        r.stopRecording(this);
+        prefs.edit().putString("gt", text(gt)).apply();
+        double[] ll = parseLatLon(text(gt));
+        r.stopRecording(this, ll == null ? null : ll[0], ll == null ? null : ll[1]);
         refresh();
     }
 
@@ -219,11 +222,24 @@ public class MainActivity extends Activity {
         rtk.setEnabled(!recording);
         noRtk.setEnabled(!recording);
         usePhone.setEnabled(!recording);
+        gt.setEnabled(!recording);
     }
 
     private static void show(TextView tv, String text, boolean error) {
         tv.setText(text);
         tv.setTextColor(error ? ERROR_COLOR : Color.DKGRAY);
+    }
+
+    /** "위도, 경도" 를 읽는다. 비었거나 잘못되면 null (오차 계산을 하지 않는다). */
+    static double[] parseLatLon(String s) {
+        String[] p = s.split(",");
+        if (p.length != 2) return null;
+        try {
+            double lat = Double.parseDouble(p[0].trim()), lon = Double.parseDouble(p[1].trim());
+            return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? new double[]{lat, lon} : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static String text(EditText e) {
@@ -286,6 +302,7 @@ public class MainActivity extends Activity {
         usePhone.setText("휴대폰 자체 GPS · 원시 측정값(ADR) · 궤도 메시지도 기록");
         usePhone.setChecked(true);
         col.addView(usePhone);
+        gt = field(col, "GT 위도, 경도 (종료 후 위치 오차 계산용, 비우면 생략)", prefs.getString("gt", ""), InputType.TYPE_CLASS_TEXT);
         LinearLayout row = new LinearLayout(this);
         startButton = button(row, "녹화 시작", v -> onStartRecording());
         stopButton = button(row, "녹화 종료", v -> onStopRecording());

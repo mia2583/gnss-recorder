@@ -31,16 +31,21 @@ import android.provider.MediaStore;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /** F9P(USB) · NTRIP · 휴대폰 위치 · 파일 기록을 모두 맡는다. 화면과 서비스가 함께 쓰는 하나뿐인 객체. */
@@ -76,6 +81,8 @@ final class Recorder {
     // ---------- 녹화 ----------
     private Session rec;
     private String lastResult;
+    /** 녹화를 시작할 때마다 늘린다. 이전 녹화의 위치 계산 결과가 새 녹화 상태를 덮지 않게 한다. */
+    private int sessionNumber;
     private LocationListener locationListener;
     private GnssMeasurementsEvent.Callback rawCallback;
     private GnssNavigationMessage.Callback navCallback;
@@ -107,6 +114,10 @@ final class Recorder {
         final OutputStream raw;
         final OutputStream rtcm;
         final OutputStream nmea;
+        // 종료 후 위치 계산에서 다시 읽을 파일
+        final Uri rawUri;
+        final Uri navUri;
+        final Uri rtcmUri;
         long f9pRows;
         long phoneRows;
         long rtcmBytes;
@@ -133,9 +144,12 @@ final class Recorder {
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             f9p = open(r, "f9p_" + (rtk ? "rtk" : "nortk") + "_" + stamp + ".csv", "text/csv");
             phone = usePhone ? open(r, "phone_" + stamp + ".csv", "text/csv") : null;
-            raw = usePhone ? open(r, "raw_" + stamp + ".txt", "text/plain") : null;
-            nav = usePhone ? open(r, "nav_" + stamp + ".txt", "text/plain") : null;
-            rtcm = open(r, "rtcm_" + stamp + ".rtcm", "application/octet-stream");
+            rawUri = usePhone ? create(r, "raw_" + stamp + ".txt", "text/plain") : null;
+            raw = usePhone ? open(r, rawUri) : null;
+            navUri = usePhone ? create(r, "nav_" + stamp + ".txt", "text/plain") : null;
+            nav = usePhone ? open(r, navUri) : null;
+            rtcmUri = create(r, "rtcm_" + stamp + ".rtcm", "application/octet-stream");
+            rtcm = open(r, rtcmUri);
             nmea = open(r, "nmea_" + stamp + ".nmea", "application/octet-stream");
             f9p.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
             if (phone != null) phone.write(Nmea.CSV_HEADER.getBytes(StandardCharsets.US_ASCII));
@@ -153,13 +167,22 @@ final class Recorder {
 
         /** 다운로드/gnss-recorder 폴더에 새 파일을 만든다. 녹화 중에도 계속 써서 앱이 죽어도 앞부분은 남는다. */
         private static OutputStream open(ContentResolver r, String name, String mime) throws IOException {
+            return open(r, create(r, name, mime));
+        }
+
+        private static Uri create(ContentResolver r, String name, String mime) throws IOException {
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             v.put(MediaStore.MediaColumns.RELATIVE_PATH, SAVE_DIR);
             Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-            OutputStream os = uri == null ? null : r.openOutputStream(uri);
-            if (os == null) throw new IOException(name + " 파일을 만들 수 없습니다");
+            if (uri == null) throw new IOException(name + " 파일을 만들 수 없습니다");
+            return uri;
+        }
+
+        private static OutputStream open(ContentResolver r, Uri uri) throws IOException {
+            OutputStream os = r.openOutputStream(uri);
+            if (os == null) throw new IOException(uri + " 파일을 열 수 없습니다");
             return new BufferedOutputStream(os);
         }
 
@@ -493,12 +516,14 @@ final class Recorder {
             return "파일을 만들지 못했습니다: " + e.getMessage();
         }
         lastResult = null;
+        sessionNumber++;
         if (usePhone) startPhoneLocation(ctx);
         ctx.startForegroundService(new Intent(ctx, RecorderService.class));
         return null;
     }
 
-    synchronized void stopRecording(Context ctx) {
+    /** 녹화를 끝낸다. 휴대폰 원시 측정값을 기록했으면 별도 스레드에서 위치를 계산해 결과 문장에 붙인다. GT 가 null 이면 오차는 빼고 보여 준다. */
+    synchronized void stopRecording(Context ctx, Double gtLat, Double gtLon) {
         if (rec == null) return;
         String last = rec.assembler.flush();
         if (last != null) addF9pRow(last);
@@ -519,8 +544,63 @@ final class Recorder {
         lastResult = "녹화 종료 · " + duration(rec) + " · F9P " + rec.f9pRows + "행 · 휴대폰 " + rec.phoneRows
                 + "행 · RTCM " + rec.rtcmBytes + " bytes · ADR " + rec.adrTotal + "건 · 궤도 메시지 " + navTotal(rec) + "건"
                 + "\n저장 위치: 내 파일 > 다운로드 > gnss-recorder";
+        if (rec.rawUri != null && rec.navUri != null) {
+            String summary = lastResult;
+            int session = sessionNumber;
+            Session done = rec;
+            Context app = ctx.getApplicationContext();
+            lastResult = summary + "\n위치 계산 중…";
+            new Thread(() -> computePosition(app, done, summary, session, gtLat, gtLon), "phone-position").start();
+        }
         rec = null;
         ctx.stopService(new Intent(ctx, RecorderService.class));
+    }
+
+    /** 닫힌 녹화 파일을 다시 읽어 위치를 계산하고, 같은 녹화의 결과 문장 뒤에 붙인다. */
+    private void computePosition(Context ctx, Session s, String summary, int session, Double gtLat, Double gtLon) {
+        String text;
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            PhonePositioner.Result r = PhonePositioner.run(readLines(cr, s.rawUri), readLines(cr, s.navUri),
+                    readBytes(cr, s.rtcmUri), gtLat, gtLon);
+            text = PhonePositioner.describe(r) + chipsetError(s.lastPhone, gtLat, gtLon);
+        } catch (IOException e) {
+            text = "위치 계산 실패: 파일을 읽지 못했습니다 (" + e.getMessage() + ")";
+        } catch (RuntimeException e) {
+            text = "위치 계산 실패: " + e.getMessage();
+        }
+        synchronized (this) {
+            if (rec == null && session == sessionNumber) lastResult = summary + "\n" + text;
+        }
+    }
+
+    /** 비교용: 휴대폰 칩셋 마지막 위치의 GT 오차. */
+    private static String chipsetError(String lastPhoneRow, Double gtLat, Double gtLon) {
+        if (lastPhoneRow == null || gtLat == null || gtLon == null) return "";
+        String[] c = lastPhoneRow.split(",", -1);
+        double[] en = PhonePositioner.horizontalOffset(gtLat, gtLon, Double.parseDouble(c[1]), Double.parseDouble(c[2]));
+        return String.format(Locale.US, "\n(비교) 휴대폰 칩셋 마지막 위치 GT 오차 %.2f m (동 %+.2f, 북 %+.2f)",
+                Math.hypot(en[0], en[1]), en[0], en[1]);
+    }
+
+    private static List<String> readLines(ContentResolver cr, Uri uri) throws IOException {
+        List<String> out = new ArrayList<>();
+        try (InputStream in = cr.openInputStream(uri)) {
+            if (in == null) throw new IOException(uri + " 를 열 수 없습니다");
+            BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.US_ASCII));
+            for (String line; (line = br.readLine()) != null; ) out.add(line);
+        }
+        return out;
+    }
+
+    private static byte[] readBytes(ContentResolver cr, Uri uri) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = cr.openInputStream(uri)) {
+            if (in == null) throw new IOException(uri + " 를 열 수 없습니다");
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     synchronized boolean recording() {
